@@ -12,7 +12,6 @@ MARKERS = ["o", "s", "^"]
 
 
 def overhead_sec(n_agents, lifetime_min):
-    """One contact resolution per agent per A-session, summed over a day."""
     tokens_per_day = n_agents * (DAY_IN_MIN / lifetime_min)
     return (tokens_per_day * T_CONTACT_RES_PROVIDER) / 1000
 

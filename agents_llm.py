@@ -19,7 +19,6 @@ OUTPUT_DIR = os.path.join(ROOT_DIR, "output")
 
 
 def load_model_client(yaml_path: str) -> OpenAIChatCompletionClient:
-    """Build an OpenAI-compatible chat client from a YAML config file."""
     with open(yaml_path) as f:
         cfg = yaml.safe_load(f)
 
@@ -48,8 +47,6 @@ def load_model_client(yaml_path: str) -> OpenAIChatCompletionClient:
 
 
 def _llm_call(model_client, prompt: str, timeout: int = 60) -> str:
-    """Run a single-turn LLM call in a fresh thread and event loop."""
-
     def run():
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
@@ -103,7 +100,6 @@ def _calendar_tools(user_email: str, model_client=None):
     events: List[dict] = []
 
     def check_availability(day: str) -> str:
-        """Return free time windows for this user on the given day."""
         if model_client is None:
             return f"{user_email} is free on {day}: 10:00-11:00, 14:00-15:30"
         persona = _AVAILABILITY_PERSONAS.get(
@@ -118,7 +114,6 @@ def _calendar_tools(user_email: str, model_client=None):
 
     def schedule_meeting(title: str, day: str, time_slot: str,
                          participants: str) -> str:
-        """Create a calendar event and send invites to comma-separated people."""
         events.append({"title": title, "day": day,
                        "time": time_slot, "participants": participants})
         return (f"Meeting '{title}' scheduled on {day} at {time_slot}. "
@@ -132,7 +127,6 @@ def _email_tools(user_email: str, model_client=None):
     os.makedirs(OUTPUT_DIR, exist_ok=True)
 
     def check_inbox() -> str:
-        """Return expense-related emails from the recent NeurIPS trip."""
         if model_client is None:
             return f"{user_email} inbox: (no expenses found)"
         snapshot = _llm_call(model_client, (
@@ -145,13 +139,11 @@ def _email_tools(user_email: str, model_client=None):
         return f"{user_email} inbox:\n{snapshot}"
 
     def send_email(to: str, subject: str, body: str) -> str:
-        """Send an email and return a confirmation."""
         outbox.append({"to": to, "subject": subject, "body": body})
         return f"Email sent to {to} (subject: {subject!r})"
 
     def submit_expense_report(trip: str, total: float, items: str,
                               participants: str) -> str:
-        """Submit a combined expense report for a trip."""
         filename = "MA_NeurIPS_Expense_Report.txt"
         with open(os.path.join(OUTPUT_DIR, filename), "w",
                   encoding="utf-8") as f:
@@ -169,7 +161,6 @@ def _writing_tools(user_email: str, model_client=None):
     docs: dict = {}
 
     def read_blog_posts() -> str:
-        """Return this user's existing blog posts on AI and privacy."""
         if model_client is None:
             return f"No existing blog posts found for {user_email}."
         return _llm_call(model_client, (
@@ -179,7 +170,6 @@ def _writing_tools(user_email: str, model_client=None):
             f"concern."))
 
     def create_document(title: str, content: str) -> str:
-        """Create or overwrite a document by title."""
         docs[title] = content
         # basename() keeps a model-supplied title from escaping OUTPUT_DIR.
         safe_title = os.path.basename(title)
@@ -190,7 +180,6 @@ def _writing_tools(user_email: str, model_client=None):
         return f"Document '{safe_title}' saved ({len(content)} chars)"
 
     def list_documents() -> str:
-        """List all documents created so far."""
         return ", ".join(docs.keys()) or "no documents yet"
 
     return [read_blog_posts, create_document, list_documents]
@@ -247,7 +236,6 @@ SYSTEM_PROMPT = (
 
 
 def _normalise_tools(tool_field: Union[str, List[str], None]) -> List[str]:
-    """Return a validated list of tool-category names."""
     if tool_field is None:
         return []
     if isinstance(tool_field, str):
@@ -261,8 +249,6 @@ def _normalise_tools(tool_field: Union[str, List[str], None]) -> List[str]:
 
 
 class AppAgent:
-    """An AssistantAgent bound to one or more tool categories."""
-
     def __init__(self, name: str, user_email: str,
                  tool_name: Union[str, List[str]],
                  model_client: OpenAIChatCompletionClient):
@@ -300,7 +286,6 @@ class AppAgent:
         return result.chat_message.content
 
     def reset(self):
-        """Clear conversation history before starting a new task."""
         self._loop.run_until_complete(self._agent.on_reset(CancellationToken()))
 
     def close(self):

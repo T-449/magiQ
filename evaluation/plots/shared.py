@@ -83,19 +83,13 @@ LIFETIME_LABELS = ["1 min", "3 min", "6 min", "12 min", "1 hr", "8 hrs", "1 day"
 LIFETIME_MINUTES = [1, 3, 6, 12, 60, 480, 1440]
 
 
+# C_proto / m, with C_proto = (RTT(agent, provider) + t_crypto) * ceil(m / Q_max)
 def amortised_overhead(rtt, t_crypto, m, q_max_values):
-    """Protocol overhead per interaction, in milliseconds.
-
-    C_proto is (RTT(agent, provider) + t_crypto) * ceil(m / Q_max), and this
-    returns C_proto / m. RTT(agent, user) is zero, since the user is colocated
-    with the initiating agent.
-    """
     return np.array([((rtt + t_crypto) * ceil(m / q)) / m
                      for q in q_max_values])
 
 
 def apply_style():
-    """Apply the shared figure style, using LaTeX text only if available."""
     sns.set_theme(style="whitegrid")
     plt.rcParams["text.usetex"] = shutil.which("latex") is not None
     plt.rcParams.update({
@@ -110,7 +104,6 @@ def apply_style():
 
 
 def style_axes(ax):
-    """Apply the shared axis treatment: ticks on two sides, no grid."""
     ax.tick_params(axis="both", which="both", bottom=True, left=True,
                    top=False, right=False)
     ax.grid(False)
@@ -118,7 +111,6 @@ def style_axes(ax):
 
 
 def save(fig, filename):
-    """Write a figure next to these scripts, whatever the current directory."""
     path = os.path.join(HERE, filename)
     fig.tight_layout()
     fig.savefig(path, dpi=150)

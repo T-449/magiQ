@@ -5,10 +5,10 @@ import time
 
 from lib.common import (
     ROOT_DIR, b64e, b64d,
-    build_tuple_message, create_key, prf, sha256, canonical_json,
+    build_tuple_message, create_key, canonical_json,
     personalized_hash_chain, verify_chain_element,
     build_merkle_tree, get_merkle_proof, verify_merkle_proof,
-    icp_time_leaf,
+    icp_time_leaf, chain_context, chain_seed,
 )
 from lib.crypto import pk_from_cert
 from lib.metrics import banner, print_crypto_costs
@@ -17,20 +17,11 @@ from agent import Agent
 
 
 class AgentMA(Agent):
-    """Agent with the C-session enabled."""
-
     def __init__(self, agent_data, policy):
         super().__init__(agent_data, policy)
-        # Orchestrator-side ICP state, None between tasks.
         self._task_state = None
 
     def run_user_agent_interaction(self, task, workflow, xmss):
-        """
-        Args:
-            task:     high-level task description.
-            workflow: list of {"agent_aid", "instruction"}, in contact order.
-            xmss:     XMSS wrapper.
-        """
         self._xmss = xmss
         if not workflow:
             raise RuntimeError("workflow is empty")
@@ -50,15 +41,12 @@ class AgentMA(Agent):
         if m * n_prime > q_tot:
             raise RuntimeError(f"ICP m*n' ({m}*{n_prime}) exceeds Q_tot ({q_tot})")
 
-        # The first t chains cover each agent once, any spare chains wrap round.
         agent_list = [w["agent_aid"] for w in workflow]
         assignments = list(agent_list) + [
             agent_list[i % t_agents] for i in range(m - t_agents)]
 
-        sid = create_key(16)
-        addr = f"{self.ed['ip']}:{self.ed['port']}"
-
         costs = {}
+        sid = self._new_sid(task, costs)
         print(f"\n[AGENT:{self.aid}] === (i) User-Agent Interaction ===")
         print(f"[AGENT:{self.aid}] Workflow: "
               + ", ".join(f"{i + 1}.{w['agent_aid']}"
@@ -69,10 +57,11 @@ class AgentMA(Agent):
         t0 = time.perf_counter()
         chains = []
         for i, aid_j in enumerate(assignments):
-            seed = prf(sid, self.aid, aid_j, f"{addr}:{i}")
-            chains.append({"agent_aid": aid_j, "seed": seed,
+            eta = create_key()
+            seed = chain_seed(eta, sid, self.aid, aid_j, i)
+            chains.append({"agent_aid": aid_j, "eta": eta,
                            "chain": personalized_hash_chain(
-                               seed, n_prime, aid_j.encode())})
+                               seed, n_prime, chain_context(sid, aid_j))})
         costs[f"PRF seeds + {m} hash chains (n'={n_prime})"] = \
             time.perf_counter() - t0
 
@@ -84,7 +73,6 @@ class AgentMA(Agent):
               + ", ".join(f"{a}={d}s" for a, d in deltas)
               + f"  (sum={sum(d for _, d in deltas)}<={delta_tot}s)")
 
-        # Two Merkle trees, one over the m chain roots and one over the t time budgets. 
         t0 = time.perf_counter()
         leaves_msg = [c["chain"][n_prime] for c in chains]
         m_root, m_levels = build_merkle_tree(leaves_msg)
@@ -123,7 +111,6 @@ class AgentMA(Agent):
             "m": m,
             "delta_tot": delta_tot,
             "sid": sid,
-            "addr": addr,
             "chains": chains,
             "q_tot": q_tot,
             "t_agents": t_agents,
@@ -135,9 +122,7 @@ class AgentMA(Agent):
             "sig_u_icp": sig_u_icp,
             "tau_start": tau_start,
             "t_start": time.time(),
-            # How many chains for a given aid have been consumed.
             "chain_next": {},
-            # Peer aid to workflow position, which is its time-leaf index.
             "step_index": {},
         }
 
@@ -145,7 +130,6 @@ class AgentMA(Agent):
         return self._task_state
 
     def reset_task_state(self):
-        """Scrub the ICP chains and seeds between tasks."""
         if self._task_state is None:
             return
         for entry in self._task_state.get("chains", []):
@@ -153,20 +137,19 @@ class AgentMA(Agent):
             if chain:
                 for i in range(len(chain)):
                     chain[i] = None
-            seed = entry.get("seed")
-            if seed:
-                entry["seed"] = b"\x00" * len(seed)
+            eta = entry.get("eta")
+            if eta:
+                entry["eta"] = b"\x00" * len(eta)
         self._task_state = None
 
     def cleanup_task(self, receivers):
-        """Wipe every A-session key, LLM history and ICP tree after a task."""
         for agent in (self, *receivers.values()):
             remaining = list(agent._session_state.keys())
             if not remaining:
                 continue
             for remote_aid in remaining:
                 state = agent._session_state.pop(remote_aid, {})
-                for key in ("k_1", "k_2", "k_sess"):
+                for key in ("k_1", "k_2", "k_sess", "eta", "gamma"):
                     value = state.get(key)
                     if value:
                         state[key] = b"\x00" * len(value)
@@ -188,8 +171,7 @@ class AgentMA(Agent):
 
         self.reset_task_state()
 
-    def _handshake_initiator(self, session, contact_info):
-        """Send m_0 carrying a pre-generated chain and its two Merkle proofs."""
+    def _handshake_initiator(self, session, contact_info, task=""):
         aid_r = contact_info["aid_r"]
         t_exp = contact_info["t_exp"]
         print(f"\n[AGENT:{self.aid}] === Handshake (initiator, MA) ===")
@@ -214,6 +196,7 @@ class AgentMA(Agent):
         tstate["chain_next"][aid_r] = used + 1
 
         chain = tstate["chains"][leaf_index]["chain"]
+        eta = tstate["chains"][leaf_index]["eta"]
         n_prime = tstate["n_prime"]
 
         icp = self.cp.get("icp", {})
@@ -245,6 +228,8 @@ class AgentMA(Agent):
 
         k_1 = create_key()
         m_0 = {
+            "sid_b64": b64e(tstate["sid"]),
+            "nu_b64": b64e(contact_info["nu"]),
             "k_1_b64": b64e(k_1),
             "info_ai": {
                 "cert_u_i": self._user.cert_u,
@@ -295,6 +280,8 @@ class AgentMA(Agent):
             "remote_aid": aid_r,
             "t_exp": t_exp,
             "tau_start": tstate["tau_start"],
+            "sid": tstate["sid"],
+            "eta": eta,
             "k_1": k_1,
             "chain_i": chain,
             "q_ir": q_ir,
@@ -305,12 +292,10 @@ class AgentMA(Agent):
             "session_expiry": time.time() + delta_ir,
             "round_num": 1,
             "tstate": tstate,
-            "check_rho0_prf": False,
         }
         return {"q_ir": q_ir, "delta_ir": delta_ir}
 
     def _on_handshake_init(self, session, msg):
-        """Verify the ICP token and both Merkle proofs, then reply with m_1."""
         m_0 = msg.get("m_0", {})
         if m_0.get("protocol") != "ma":
             return super()._on_handshake_init(session, msg)
@@ -326,6 +311,8 @@ class AgentMA(Agent):
         q_ir = m_0["Q_ir"]
         delta_ir = m_0["delta_ir"]
         next_tok = m_0["next_tok"]
+        sid = b64d(m_0["sid_b64"])
+        nu = b64d(m_0["nu_b64"])
         k_1 = b64d(m_0["k_1_b64"])
         id_pk_i = b64d(info["id_pk_i_b64"])
         cert_u_i = info["cert_u_i"]
@@ -366,9 +353,8 @@ class AgentMA(Agent):
         costs["XMSS verify sigma^A_I_init"] = time.perf_counter() - t0
         print(f"[AGENT:{self.aid}] OK sigma^A_I_init valid")
 
-        # Contact-policy enforcement at the receiver.
         t0 = time.perf_counter()
-        self.verify_sig_ta_ac(sig_ta_ac, aid_i, id_pk_i)
+        self.verify_sig_ta_ac(sig_ta_ac, nu, aid_i, id_pk_i)
         costs["XMSS verify sigma^TA_ac"] = time.perf_counter() - t0
 
         pk_u_i = pk_from_cert(cert_u_i)
@@ -404,7 +390,7 @@ class AgentMA(Agent):
         preimage = b64d(next_tok["preimage_b64"])
         t0 = time.perf_counter()
         if not verify_chain_element(preimage, q_ir - 1, q_ir,
-                                    image, self.aid.encode()):
+                                    image, chain_context(sid, self.aid)):
             raise RuntimeError("NextTok verification failed")
         costs["SHA-256 NextTok chain verify"] = time.perf_counter() - t0
         print(f"[AGENT:{self.aid}] OK NextTok valid")
@@ -427,96 +413,22 @@ class AgentMA(Agent):
               f"(leaf={time_leaf_index}/{t_agents}, Delta_j={delta_ir}s)")
         print(f"[AGENT:{self.aid}] OK m_0 verified, building m_1 ...")
 
-        k_2 = create_key()
-        t0 = time.perf_counter()
-        k_sess = sha256(k_1 + k_2)
-        costs["SHA-256 k_sess derivation"] = time.perf_counter() - t0
+        window_end = tau_start + delta_tot
+        self._claim_fresh([
+            (b"nu:" + nu, None),
+            (b"root:" + image, window_end),
+            (b"tleaf:" + m_root_time + time_leaf_index.to_bytes(4, "big"),
+             window_end),
+        ])
 
-        rcp = self.cp.get("rcp", {})
-        if not any(c.get("peer_aid") == aid_i
-                   for c in rcp.get("allowed_contacts", [])):
-            raise RuntimeError(f"{aid_i} not in RCP allowed_contacts")
-        q_ri = int(rcp["Q"])
-        delta_ri = int(rcp["delta_sec"])
-
-        t0 = time.perf_counter()
-        seed_r = prf(k_2, self.aid, aid_i, 0)
-        chain_r = personalized_hash_chain(seed_r, q_ri, aid_i.encode())
-        costs[f"PRF seed + hash chain (n={q_ri})"] = time.perf_counter() - t0
-        s_n = chain_r[q_ri]
-        s_n_minus_1 = chain_r[q_ri - 1]
-        print(f"[AGENT:{self.aid}] Receiver chain built "
-              f"(n={q_ri}, root={s_n.hex()[:16]}...)")
-
-        t0 = time.perf_counter()
-        sig_u_r_cp, tau_start_r = self._user.user_sign_rcp(
-            self.aid, s_n, q_ri, delta_ri)
-        costs["XMSS sign tok^msg+Time (RCP)"] = time.perf_counter() - t0
-        print(f"[AGENT:{self.aid}] OK tok^msg+Time (RCP) signed "
-              f"(tau'_start={tau_start_r})")
-
-        res_1 = "handshake_ack"
-        m_1 = {
-            "k_2_b64": b64e(k_2),
-            "res_1": res_1,
-            "Q_ri": q_ri,
-            "delta_ri": delta_ri,
-            "tau_start_r": tau_start_r,
-            "next_tok_r": {"image_b64": b64e(s_n),
-                           "preimage_b64": b64e(s_n_minus_1)},
-            "next_tok_i": {"preimage_b64": b64e(preimage)},
-            "sig_u_r_cp_b64": b64e(sig_u_r_cp),
-        }
-        t0 = time.perf_counter()
-        tag_1 = prf(k_sess, canonical_json(m_1))
-        costs["HMAC-SHA256 tag_1 compute"] = time.perf_counter() - t0
-
-        session.send({"type": "handshake_resp", "m_1": m_1,
-                      "tag_1_b64": b64e(tag_1)})
-        print(f"[AGENT:{self.aid}] OK Handshake response sent to {aid_i}")
+        reply = self._send_m_1(session, aid_i, sid, k_1, preimage, costs)
         print_crypto_costs(f"Handshake Recv (MA): {self.aid}", costs)
-
-        delta_eff = min(delta_ir, delta_ri)
-        session_expiry = tau_now + delta_eff
-        print(f"[AGENT:{self.aid}] Session expiry = tau_now + "
-              f"min({delta_ir}, {delta_ri}) = {delta_eff}s")
-
-        self._session_state[aid_i] = {
-            "role": "receiver",
-            "remote_aid": aid_i,
-            "tau_start": tau_start,
-            "tau_start_r": tau_start_r,
-            "k_1": k_1, "k_2": k_2, "k_sess": k_sess,
-            "q_ir": q_ir, "delta_ir": delta_ir,
-            "q_ri": q_ri, "delta_ri": delta_ri,
-            "chain_r": chain_r,
-            "last_s_released_idx": q_ri - 1,
-            "last_rho_seen": preimage,
-            "last_rho_seen_idx": q_ir - 1,
-            "chain_i_root": image,
-            "ctr_rcp": q_ri - 1,
-            "ctr_icp": q_ir - 1,
-            "session_expiry": session_expiry,
-            "round_num": 1,
-            "check_rho0_prf": False,
-        }
-        chain_r[q_ri] = None
-
-        return {
-            "role": "receiver",
-            "local_aid": self.aid,
-            "remote_aid": aid_i,
-            "k_sess": k_sess,
-            "q_ir": q_ir,
-            "delta_ir": delta_ir,
-            "q_ri": q_ri,
-            "delta_ri": delta_ri,
-            "res_1": res_1,
-            "session_expiry": session_expiry,
-        }
+        return self._store_receiver_state(
+            aid_i, reply, sid=sid, peer_chain_addr=leaf_index, k_1=k_1,
+            q_ir=q_ir, delta_ir=delta_ir, tau_start=tau_start,
+            tau_now=tau_now, preimage=preimage, chain_root=image)
 
     def send_data_request(self, session, req):
-        """Enforce the task-wide deadline before each request."""
         state = self._session_state.get(session.remote_aid)
         if state and state.get("role") == "initiator":
             tstate = state.get("tstate")
@@ -525,7 +437,6 @@ class AgentMA(Agent):
         return super().send_data_request(session, req)
 
     def run_workflow(self, workflow, receivers, xmss):
-        """Run the inter-agent communication phase end to end."""
         if self._task_state is None:
             raise RuntimeError(
                 f"{self.aid}: run_user_agent_interaction() must be called "
@@ -723,7 +634,6 @@ class AgentMA(Agent):
                 "using your tools and the current task context.")
 
     def _extract_step_handoff(self, convo_result: dict, target_aid: str) -> str:
-        """Pull the receiver's factual statements out of a finished step."""
         if not convo_result:
             return ""
         transcript = convo_result.get("transcript") or []
@@ -760,7 +670,6 @@ class AgentMA(Agent):
         return "\n".join(lines)
 
     def _finalize_workflow_artifacts(self, handoff_history):
-        """Write deterministic artifacts once every workflow step succeeded."""
         if not self._task_state:
             return
         task_text = (self._task_state.get("task") or "").lower()
@@ -771,7 +680,6 @@ class AgentMA(Agent):
 
     @staticmethod
     def _handoff_facts(handoff: str) -> str:
-        """Return just the fact lines from one handoff block."""
         facts = []
         started = False
         for line in (handoff or "").splitlines():

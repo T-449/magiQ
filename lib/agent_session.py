@@ -1,7 +1,3 @@
-"""
-Authenticated PQ-TLS session between two agents, with per-phase byte accounting.
-"""
-
 import json
 from collections import defaultdict
 
@@ -15,8 +11,6 @@ def _json_default(o):
 
 
 class AgentSession:
-    """Wraps an established agent-to-agent PQ-TLS connection."""
-
     def __init__(self, tls_conn, local_aid, remote_aid, remote_cert):
         self._conn = tls_conn
         self.local_aid = local_aid

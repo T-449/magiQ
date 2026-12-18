@@ -4,7 +4,7 @@ import time
 from lib.common import (
     load_config, debug, sha256, sha256_hex, b64e, b64d,
     keys_dir, certs_dir, registries_dir,
-    save_bytes, save_json, build_tuple_message,
+    save_bytes, save_json, build_tuple_message, create_key,
 )
 from lib.crypto import (
     MLDSAWrapper, verify_certificate, pk_from_cert, XMSS_ALGO, MLDSA_ALGO,
@@ -18,7 +18,6 @@ def _t():
 
 
 class Provider:
-
     def __init__(self, xmss):
         self.name = _CFG["provider"]["name"]
         self._xmss = xmss
@@ -64,7 +63,6 @@ class Provider:
         ca.register_provider(self._tls_cert, self._id_cert)
 
     def handle_request(self, req):
-        """Dispatch one request arriving over the provider's TLS listener."""
         action = req.get("action")
         debug("PROVIDER", f"action={action}")
         handlers = {
@@ -111,7 +109,6 @@ class Provider:
         return {"success": True, "message": "registered", "crypto_timing": timing}
 
     def _verify_identity_external(self, uid):
-        """Stand-in for an external identity check such as OIDC."""
         debug("PROVIDER", f"[OIDC] {uid} accepted")
         return True
 
@@ -208,7 +205,6 @@ class Provider:
                 "crypto_timing": timing}
 
     def _init_counters(self, aid, cp):
-        """Seed the contact budget counters from the policy's allowed_contacts."""
         self.counters.setdefault(aid, {})
         for entry in cp.get("allowed_contacts", []):
             peer = entry["peer_aid"]
@@ -216,7 +212,6 @@ class Provider:
             debug("PROVIDER", f"counter[{aid}][{peer}] = {entry.get('Q', 0)}")
 
     def _handle_contact_request(self, req):
-        """Authorise an initiator A_I that wants to reach a receiver A_R."""
         aid_i = req["aid_i"]
         aid_r = req["aid_r"]
         timing = {}
@@ -259,11 +254,12 @@ class Provider:
         cert_a_r_b = json.dumps(cert_a_r, sort_keys=True,
                                 separators=(",", ":")).encode()
 
+        nu = create_key(16)
         t0 = _t()
         sig_ta_ac = self._xmss.sign(
             self._id_handle,
             build_tuple_message(
-                t_exp,
+                nu, t_exp,
                 json.dumps(cert_u_r, sort_keys=True,
                            separators=(",", ":")).encode(),
                 aid_r, ed_r_b, cert_a_r_b, id_pk_r,
@@ -279,6 +275,7 @@ class Provider:
 
         return {
             "success": True,
+            "nu_b64": b64e(nu),
             "t_exp": t_exp,
             "cert_u_r": cert_u_r,
             "aid_r": aid_r,

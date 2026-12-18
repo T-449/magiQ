@@ -4,11 +4,13 @@ import time
 from collections import defaultdict
 
 from lib.agent_session import AgentSession
+from lib.commitment import COMMIT_COST_LABEL, commit_task
 from lib.common import (
     certs_dir, save_json, safe_name, build_tuple_message,
     create_key, prf, sha256, canonical_json, b64e, b64d,
     personalized_hash_chain, verify_chain_element, verify_chain_step,
-    prf_verify,
+    prf_verify, protocol_variant, make_sid, chain_context, chain_seed,
+    ReplayCache,
 )
 from lib.crypto import pk_from_cert
 from lib.metrics import print_crypto_costs, print_bandwidth_costs
@@ -21,7 +23,6 @@ AGENT_SESSION_TIMEOUT_SEC = 900
 
 
 class Agent:
-
     def __init__(self, agent_data, policy):
         self.user_uid = agent_data["user_uid"]
         self.name = agent_data["name"]
@@ -59,6 +60,7 @@ class Agent:
 
         self.contacts = {}
         self._session_state = {}
+        self._replay = ReplayCache()
         self._safe = safe_name(self.aid)
 
         self._llm_total_calls = 0
@@ -74,7 +76,6 @@ class Agent:
         self.start_listener()
 
     def handle_message(self, session, msg):
-        """Route one message received over an agent-to-agent session."""
         msg_type = msg.get("type")
         print(f"[AGENT:{self.aid}] handle_message: type={msg_type}")
         if msg_type == "handshake_init":
@@ -88,8 +89,7 @@ class Agent:
         print(f"[AGENT:{self.aid}] Unknown message type: {msg_type}")
         return None
 
-    def start_A_session(self, target_aid, xmss):
-        """Contact the provider, open PQ-TLS, send m_0 and verify m_1."""
+    def start_A_session(self, target_aid, xmss, task=""):
         self._xmss = xmss
         contact_info = self.initiate_contact(target_aid, xmss)
 
@@ -97,7 +97,7 @@ class Agent:
         session = self._connect_to_agent(contact_info)
         print(f"[AGENT:{self.aid}] OK PQ-TLS established")
 
-        hs_state = self._handshake_initiator(session, contact_info)
+        hs_state = self._handshake_initiator(session, contact_info, task)
         resp_msg = session.recv()
         if resp_msg is None:
             raise RuntimeError("handshake response not received")
@@ -117,10 +117,10 @@ class Agent:
             "session_expiry": resp_state["session_expiry"],
         }
 
-    def verify_sig_ta_ac(self, sig_ta_ac, aid_i, id_pk_i):
+    def verify_sig_ta_ac(self, sig_ta_ac, nu, aid_i, id_pk_i):
         t_exp = self.cp.get("expiry", "2099-01-01T00:00:00Z")
         msg = build_tuple_message(
-            t_exp,
+            nu, t_exp,
             canonical_json(self._user.cert_u),
             self.aid,
             self.ed_bytes(),
@@ -136,8 +136,20 @@ class Agent:
             raise RuntimeError("sigma^TA_ac verification failed")
         print(f"[AGENT:{self.aid}] OK sigma^TA_ac valid ({len(sig_ta_ac)}B)")
 
-    def _handshake_initiator(self, session, contact_info):
-        """Build and send m_0, then stash the state needed to verify m_1."""
+    def _new_sid(self, task, costs):
+        variant = protocol_variant()
+        crs_pk = self._ca.crs.pk if self._ca.crs else None
+        t0 = time.perf_counter()
+        c_task, _ = commit_task(task, variant, crs_pk)
+        costs[COMMIT_COST_LABEL[variant]] = time.perf_counter() - t0
+        return make_sid(c_task)
+
+    def _claim_fresh(self, entries):
+        replayed = self._replay.claim(entries)
+        if replayed is not None:
+            raise RuntimeError(f"replayed handshake ({replayed.split(b':')[0].decode()})")
+
+    def _handshake_initiator(self, session, contact_info, task=""):
         aid_r = contact_info["aid_r"]
         t_exp = contact_info["t_exp"]
         print(f"\n[AGENT:{self.aid}] === Handshake (initiator) ===")
@@ -150,11 +162,13 @@ class Agent:
         delta_ir = int(icp["delta_tot_sec"])
 
         costs = {}
+        sid = self._new_sid(task, costs)
 
         k_1 = create_key()
+        eta = create_key()
         t0 = time.perf_counter()
-        seed = prf(k_1, self.aid, aid_r, 0)
-        chain = personalized_hash_chain(seed, q_ir, aid_r.encode())
+        seed = chain_seed(eta, sid, self.aid, aid_r, 0)
+        chain = personalized_hash_chain(seed, q_ir, chain_context(sid, aid_r))
         costs[f"PRF seed + hash chain (n'={q_ir})"] = time.perf_counter() - t0
         print(f"[AGENT:{self.aid}] Generated k_1 ({len(k_1)}B), "
               f"chain built (n'={q_ir}, root={chain[q_ir].hex()[:16]}...)")
@@ -167,6 +181,8 @@ class Agent:
               f"(tau_start={tau_start})")
 
         m_0 = {
+            "sid_b64": b64e(sid),
+            "nu_b64": b64e(contact_info["nu"]),
             "k_1_b64": b64e(k_1),
             "info_ai": {
                 "cert_u_i": self._user.cert_u,
@@ -205,6 +221,8 @@ class Agent:
             "remote_aid": aid_r,
             "t_exp": t_exp,
             "tau_start": tau_start,
+            "sid": sid,
+            "eta": eta,
             "k_1": k_1,
             "chain_i": chain,
             "q_ir": q_ir,
@@ -218,7 +236,6 @@ class Agent:
         return {"q_ir": q_ir, "delta_ir": delta_ir}
 
     def _on_handshake_resp(self, session, msg):
-        """Initiator side: verify m_1 and fix the effective session expiry."""
         aid_r = session.remote_aid
         state = self._session_state.get(aid_r)
         if state is None or state["role"] != "initiator":
@@ -268,7 +285,8 @@ class Agent:
               f"({tau_now - tau_start_r}s of {delta_ri}s elapsed)")
 
         t0 = time.perf_counter()
-        if not verify_chain_step(s_n_minus_1, q_ri, self.aid.encode(), s_n):
+        if not verify_chain_step(s_n_minus_1, q_ri,
+                                 chain_context(state["sid"], self.aid), s_n):
             raise RuntimeError("s_n chain-step verification failed")
         costs["SHA-256 chain-step verify (s_n)"] = time.perf_counter() - t0
         print(f"[AGENT:{self.aid}] OK s_n chain-step valid")
@@ -300,7 +318,6 @@ class Agent:
         }
 
     def _on_handshake_init(self, session, msg):
-        """Receiver side: verify m_0 and reply with m_1."""
         aid_i = session.remote_aid
         print(f"\n[AGENT:{self.aid}] === Handshake (receiver from {aid_i}) ===")
 
@@ -313,6 +330,8 @@ class Agent:
         q_ir = m_0["Q_ir"]
         delta_ir = m_0["delta_ir"]
         next_tok = m_0["next_tok"]
+        sid = b64d(m_0["sid_b64"])
+        nu = b64d(m_0["nu_b64"])
         k_1 = b64d(m_0["k_1_b64"])
         id_pk_i = b64d(info["id_pk_i_b64"])
         cert_u_i = info["cert_u_i"]
@@ -340,14 +359,11 @@ class Agent:
         costs["XMSS verify sigma^A_I_init"] = time.perf_counter() - t0
         print(f"[AGENT:{self.aid}] OK sigma^A_I_init valid")
 
-        # This is where the contact policy is enforced at the receiver, so the
-        # provider's authorisation has to be verified, not merely present.
         t0 = time.perf_counter()
-        self.verify_sig_ta_ac(sig_ta_ac, aid_i, id_pk_i)
+        self.verify_sig_ta_ac(sig_ta_ac, nu, aid_i, id_pk_i)
         costs["XMSS verify sigma^TA_ac"] = time.perf_counter() - t0
 
         pk_u_i = pk_from_cert(cert_u_i)
-        rcp = self.cp.get("rcp", {})
         chain_root = b64d(next_tok["image_b64"])
         tau_start = int(m_0["tau_start"])
         t0 = time.perf_counter()
@@ -366,32 +382,43 @@ class Agent:
         print(f"[AGENT:{self.aid}] OK ICP time window valid "
               f"({tau_now - tau_start}s of {delta_ir}s elapsed)")
 
-        image = b64d(next_tok["image_b64"])
         preimage = b64d(next_tok["preimage_b64"])
         t0 = time.perf_counter()
         if not verify_chain_element(preimage, q_ir - 1, q_ir,
-                                    image, self.aid.encode()):
+                                    chain_root, chain_context(sid, self.aid)):
             raise RuntimeError("NextTok verification failed")
         costs["SHA-256 NextTok chain verify"] = time.perf_counter() - t0
         print(f"[AGENT:{self.aid}] OK NextTok valid, building m_1 ...")
 
+        self._claim_fresh([(b"nu:" + nu, None),
+                           (b"root:" + chain_root, tau_start + delta_ir)])
+
+        reply = self._send_m_1(session, aid_i, sid, k_1, preimage, costs)
+        print_crypto_costs(f"Handshake Recv: {self.aid}", costs)
+        return self._store_receiver_state(
+            aid_i, reply, sid=sid, peer_chain_addr=0, k_1=k_1,
+            q_ir=q_ir, delta_ir=delta_ir, tau_start=tau_start,
+            tau_now=tau_now, preimage=preimage, chain_root=chain_root)
+
+    def _send_m_1(self, session, aid_i, sid, k_1, preimage, costs):
         k_2 = create_key()
         t0 = time.perf_counter()
         k_sess = sha256(k_1 + k_2)
         costs["SHA-256 k_sess derivation"] = time.perf_counter() - t0
 
+        rcp = self.cp.get("rcp", {})
         if not any(c.get("peer_aid") == aid_i
                    for c in rcp.get("allowed_contacts", [])):
             raise RuntimeError(f"{aid_i} not in RCP allowed_contacts")
         q_ri = int(rcp["Q"])
         delta_ri = int(rcp["delta_sec"])
 
+        gamma = create_key()
         t0 = time.perf_counter()
-        seed_r = prf(k_2, self.aid, aid_i, 0)
-        chain_r = personalized_hash_chain(seed_r, q_ri, aid_i.encode())
+        seed_r = chain_seed(gamma, sid, self.aid, aid_i, 0)
+        chain_r = personalized_hash_chain(seed_r, q_ri, chain_context(sid, aid_i))
         costs[f"PRF seed + hash chain (n={q_ri})"] = time.perf_counter() - t0
         s_n = chain_r[q_ri]
-        s_n_minus_1 = chain_r[q_ri - 1]
         print(f"[AGENT:{self.aid}] Receiver chain built "
               f"(n={q_ri}, root={s_n.hex()[:16]}...)")
 
@@ -410,7 +437,7 @@ class Agent:
             "delta_ri": delta_ri,
             "tau_start_r": tau_start_r,
             "next_tok_r": {"image_b64": b64e(s_n),
-                           "preimage_b64": b64e(s_n_minus_1)},
+                           "preimage_b64": b64e(chain_r[q_ri - 1])},
             "next_tok_i": {"preimage_b64": b64e(preimage)},
             "sig_u_r_cp_b64": b64e(sig_u_r_cp),
         }
@@ -421,8 +448,15 @@ class Agent:
         session.send({"type": "handshake_resp", "m_1": m_1,
                       "tag_1_b64": b64e(tag_1)})
         print(f"[AGENT:{self.aid}] OK Handshake response sent to {aid_i}")
-        print_crypto_costs(f"Handshake Recv: {self.aid}", costs)
+        chain_r[q_ri] = None
+        return {"k_2": k_2, "k_sess": k_sess, "gamma": gamma,
+                "chain_r": chain_r, "q_ri": q_ri, "delta_ri": delta_ri,
+                "tau_start_r": tau_start_r, "res_1": res_1}
 
+    def _store_receiver_state(self, aid_i, reply, sid, peer_chain_addr, k_1,
+                              q_ir, delta_ir, tau_start, tau_now, preimage,
+                              chain_root):
+        q_ri, delta_ri = reply["q_ri"], reply["delta_ri"]
         delta_eff = min(delta_ir, delta_ri)
         session_expiry = tau_now + delta_eff
         print(f"[AGENT:{self.aid}] Session expiry = tau_now + "
@@ -431,12 +465,15 @@ class Agent:
         self._session_state[aid_i] = {
             "role": "receiver",
             "remote_aid": aid_i,
+            "sid": sid,
+            "gamma": reply["gamma"],
+            "peer_chain_addr": peer_chain_addr,
             "tau_start": tau_start,
-            "tau_start_r": tau_start_r,
-            "k_1": k_1, "k_2": k_2, "k_sess": k_sess,
+            "tau_start_r": reply["tau_start_r"],
+            "k_1": k_1, "k_2": reply["k_2"], "k_sess": reply["k_sess"],
             "q_ir": q_ir, "delta_ir": delta_ir,
             "q_ri": q_ri, "delta_ri": delta_ri,
-            "chain_r": chain_r,
+            "chain_r": reply["chain_r"],
             "last_s_released_idx": q_ri - 1,
             "last_rho_seen": preimage,
             "last_rho_seen_idx": q_ir - 1,
@@ -446,23 +483,20 @@ class Agent:
             "session_expiry": session_expiry,
             "round_num": 1,
         }
-        chain_r[q_ri] = None
-
         return {
             "role": "receiver",
             "local_aid": self.aid,
             "remote_aid": aid_i,
-            "k_sess": k_sess,
+            "k_sess": reply["k_sess"],
             "q_ir": q_ir,
             "delta_ir": delta_ir,
             "q_ri": q_ri,
             "delta_ri": delta_ri,
-            "res_1": res_1,
+            "res_1": reply["res_1"],
             "session_expiry": session_expiry,
         }
 
     def send_data_request(self, session, req):
-        """Send one request and block for the matched response."""
         aid_r = session.remote_aid
         state = self._session_state.get(aid_r)
         if state is None or state["role"] != "initiator":
@@ -485,6 +519,8 @@ class Agent:
             "next_tok_icp_b64": b64e(rho_i),
             "next_tok_rcp_b64": b64e(state["last_s_seen"]),
         }
+        if icp_idx == 0:
+            m_i["eta_b64"] = b64e(state["eta"])
         t0 = time.perf_counter()
         tag_i = prf(state["k_sess"], canonical_json(m_i))
         costs["HMAC-SHA256 tag compute"] = time.perf_counter() - t0
@@ -498,10 +534,6 @@ class Agent:
         state["last_rho_released_idx"] = icp_idx
         state["ctr_icp"] -= 1
 
-        if icp_idx == 0 and state.get("check_rho0_prf", True):
-            if rho_i != prf(state["k_1"], self.aid, aid_r, 0):
-                raise RuntimeError("rho_0 PRF check failed")
-
         print_crypto_costs(
             f"Data req #{round_num} outgoing (A_I): {self.aid}", costs)
 
@@ -511,13 +543,12 @@ class Agent:
         return self.handle_message(session, resp_msg)
 
     def _on_data_request(self, session, msg):
-        """Receiver side: verify a request, answer it, release the next token."""
         aid_i = session.remote_aid
         state = self._session_state.get(aid_i)
         if state is None or state["role"] != "receiver":
             raise RuntimeError(f"No receiver state for {aid_i}")
 
-        if state["ctr_rcp"] <= 0:
+        if state["ctr_rcp"] <= 0 or state["ctr_icp"] <= 0:
             session.send({"type": "error", "reason": "quota exhausted"})
             return {"error": "quota_exhausted"}
         if time.time() > state["session_expiry"]:
@@ -545,9 +576,13 @@ class Agent:
         icp_idx = state["q_ir"] - round_num
         t0 = time.perf_counter()
         if not verify_chain_step(rho_new, icp_idx + 1,
-                                 self.aid.encode(), state["last_rho_seen"]):
+                                 chain_context(state["sid"], self.aid),
+                                 state["last_rho_seen"]):
             raise RuntimeError("NextTok^ICP chain-step verification failed")
         costs["SHA-256 ICP chain-step verify"] = time.perf_counter() - t0
+        if icp_idx == 0:
+            self._check_chain_seed(m, "eta_b64", rho_new, state["sid"],
+                                   aid_i, self.aid, state["peer_chain_addr"])
 
         res = self._handle_app_request(m["req"])
 
@@ -563,6 +598,8 @@ class Agent:
             "next_tok_icp_b64": b64e(rho_new),
             "next_tok_rcp_b64": b64e(s_new),
         }
+        if rcp_new_idx == 0:
+            m_resp["gamma_b64"] = b64e(state["gamma"])
         t0 = time.perf_counter()
         tag_resp = prf(state["k_sess"], canonical_json(m_resp))
         costs["HMAC-SHA256 response tag compute"] = time.perf_counter() - t0
@@ -582,16 +619,9 @@ class Agent:
         state["ctr_icp"] -= 1
         state["ctr_rcp"] -= 1
         state["round_num"] = round_num
-
-        if (state["ctr_icp"] == 0 and icp_idx == 0
-                and state.get("check_rho0_prf", True)):
-            if rho_new != prf(state["k_1"], aid_i, self.aid, 0):
-                raise RuntimeError("rho_0 PRF check failed")
-
         return {"round": round_num, "res": res}
 
     def _on_data_response(self, session, msg):
-        """Initiator side: verify a response and advance both chain positions."""
         aid_r = session.remote_aid
         state = self._session_state.get(aid_r)
         if state is None or state["role"] != "initiator":
@@ -625,7 +655,8 @@ class Agent:
         s_new = b64d(m["next_tok_rcp_b64"])
         t0 = time.perf_counter()
         if not verify_chain_step(s_new, state["last_s_seen_idx"],
-                                 self.aid.encode(), state["last_s_seen"]):
+                                 chain_context(state["sid"], self.aid),
+                                 state["last_s_seen"]):
             raise RuntimeError("NextTok^RCP chain-step verification failed")
         costs["SHA-256 RCP chain-step verify"] = time.perf_counter() - t0
 
@@ -637,15 +668,19 @@ class Agent:
         print_crypto_costs(
             f"Data resp #{round_num} verify (A_I): {self.aid}", costs)
 
-        if (state["ctr_rcp"] == 0 and state["last_s_seen_idx"] == 0
-                and state.get("check_rho0_prf", True)):
-            if s_new != prf(state["k_2"], aid_r, self.aid, 0):
-                raise RuntimeError("s_0 PRF check failed")
-
+        if state["last_s_seen_idx"] == 0:
+            self._check_chain_seed(m, "gamma_b64", s_new, state["sid"],
+                                   aid_r, self.aid, 0)
         return m["res"]
 
+    @staticmethod
+    def _check_chain_seed(m, key, value, sid, aid_owner, aid_peer, addr):
+        if key not in m:
+            raise RuntimeError(f"chain seed released without {key}")
+        if value != chain_seed(b64d(m[key]), sid, aid_owner, aid_peer, addr):
+            raise RuntimeError("chain seed PRF check failed")
+
     def terminate_A_session(self, session):
-        """Close the session and scrub its crypto state from memory."""
         remote_aid = session.remote_aid
         bw_stats = session.bandwidth_stats()
 
@@ -662,7 +697,7 @@ class Agent:
 
         state = self._session_state.pop(remote_aid, None)
         if state:
-            for key in ("k_1", "k_2", "k_sess"):
+            for key in ("k_1", "k_2", "k_sess", "eta", "gamma"):
                 if key in state:
                     state[key] = b"\x00" * len(state[key])
             for chain_key in ("chain_i", "chain_r"):
@@ -677,7 +712,6 @@ class Agent:
         return bw_stats
 
     def run_receiver_loop(self, result):
-        """Accept one incoming A-session and dispatch until the peer closes."""
         session = self.accept_session(timeout=30)
         if not session:
             return
@@ -689,7 +723,11 @@ class Agent:
                 break
             if msg is None:
                 break
-            out = self.handle_message(session, msg)
+            try:
+                out = self.handle_message(session, msg)
+            except Exception:
+                session.close()
+                raise
             if msg.get("type") == "handshake_init":
                 result["handshake"] = out
 
@@ -713,7 +751,6 @@ class Agent:
             self._app_agent = None
 
     def _timed_llm_reply(self, prompt: str, label: str, task_stats=None) -> str:
-        """Run one LLM call and record its latency."""
         t0 = time.perf_counter()
         reply = self._app_agent.reply(prompt)
         dt = time.perf_counter() - t0
@@ -739,7 +776,6 @@ class Agent:
               f"total={stats.get('sec', 0.0) * 1000:.2f} ms")
 
     def _handle_app_request(self, req):
-        """Receiver side: hand an incoming message to the LLM agent."""
         if self._app_agent is None or "msg" not in req:
             return {"status": "ok", "echo": req}
 
@@ -869,7 +905,6 @@ class Agent:
                 "task_stats": task_stats}
 
     def _connect_to_agent(self, contact_info):
-        """Open PQ-TLS to the peer and exchange application certificates."""
         aid_r = contact_info["aid_r"]
         host = contact_info["ed_r"]["ip"]
         port = int(contact_info["ed_r"]["port"])
@@ -973,7 +1008,6 @@ class Agent:
             self._listener_thread.join(timeout=3)
 
     def initiate_contact(self, target_aid, xmss):
-        """Ask the provider for authorisation to reach target_aid."""
         if self._tls is None:
             raise RuntimeError(f"Agent {self.aid}: call setup() first")
         costs = {}
@@ -993,6 +1027,7 @@ class Agent:
             raise RuntimeError(f"Contact denied: {message}")
         print(f"[AGENT:{self.aid}] OK Provider granted access")
 
+        nu = b64d(resp["nu_b64"])
         t_exp = resp["t_exp"]
         cert_u_r = resp["cert_u_r"]
         aid_r = resp["aid_r"]
@@ -1034,7 +1069,7 @@ class Agent:
         t0 = time.perf_counter()
         if not xmss.verify(
                 build_tuple_message(
-                    t_exp, canonical_json(cert_u_r), aid_r,
+                    nu, t_exp, canonical_json(cert_u_r), aid_r,
                     ed_r_b, canonical_json(cert_a_r),
                     id_pk_r, pk_r, sig_id_r, sig_a_r, aid_i, id_pk_i),
                 sig_ta_ac, self._provider_id_pk):
@@ -1050,14 +1085,13 @@ class Agent:
             "t_exp": t_exp, "aid_r": aid_r, "ed_r": ed_r,
             "cert_a_r": cert_a_r, "pk_r": pk_r, "id_pk_r": id_pk_r,
             "cert_u_r": cert_u_r, "pk_u_r": pk_u_r,
-            "sig_ta_ac": sig_ta_ac,
+            "sig_ta_ac": sig_ta_ac, "nu": nu,
         }
         self.contacts[aid_r] = contact_info
         print(f"[AGENT:{self.aid}] Stored contact: {aid_r}")
         return contact_info
 
     def request_signature(self, message):
-        """All agent signing goes through the user, which holds the keys."""
         return self._user.agent_xmss_sign(self.aid, message)
 
     def ed_bytes(self):

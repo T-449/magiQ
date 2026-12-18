@@ -1,12 +1,3 @@
-"""
-Reproduce Table 1, the computational overhead table, on any host.
-
-
-Usage:
-    python evaluation/bench_table1.py [--reps N] [--rounds N] [--xmss ALGO]
-
-"""
-
 import argparse
 import glob
 import json
@@ -24,6 +15,7 @@ REPO_ROOT = os.path.dirname(HERE)
 sys.path.insert(0, REPO_ROOT)
 
 CAPTURED = []
+BENCH_TASK = "bench task"
 
 USER_TOKEN_KEY = "XMSS sign tok^msg+Time (ICP)"
 
@@ -59,12 +51,8 @@ FIXED_COST_ROWS = (
 )
 
 
+# Modules bind print_crypto_costs at import time, so each one is patched.
 def _install_capture():
-    """Tee every print_crypto_costs() call into CAPTURED.
-
-    Each module did `from lib.metrics import print_crypto_costs`, which binds
-    the name at import time, so every importing module has to be patched too.
-    """
     import lib.metrics as metrics
     real = metrics.print_crypto_costs
 
@@ -82,7 +70,6 @@ def _install_capture():
 
 
 def _samples_for(prefix, side, mode):
-    """Collect the per-invocation totals matching a title prefix."""
     out = []
     for title, local, remote in CAPTURED:
         if not title.startswith(prefix):
@@ -116,7 +103,6 @@ def _summarise(samples):
 
 
 def stub_app_layer(agent, size=0):
-    """Replace the LLM application layer with a fixed-size responder."""
     agent._app_agent = None
     agent._handle_app_request = lambda req, reply="R" * size: {"msg": reply}
 
@@ -158,12 +144,11 @@ def build_phase(agent_cls, cfg):
 
 
 def drive(initiator, receiver, xmss, rounds):
-    """Run one A-session with the given number of data rounds."""
     rx = {}
     thread = threading.Thread(target=receiver.run_receiver_loop, args=(rx,),
                               daemon=True)
     thread.start()
-    session = initiator.start_A_session(receiver.aid, xmss)["session"]
+    session = initiator.start_A_session(receiver.aid, xmss, BENCH_TASK)["session"]
 
     deadline = time.time() + 30
     while rx.get("handshake") is None and time.time() < deadline:
@@ -196,13 +181,11 @@ def teardown(xmss, server, agents):
 
 
 def reset_state_dirs():
-    """Remove the runtime-generated key, cert and registry directories."""
     for name in ("keys", "certs", "registries"):
         shutil.rmtree(os.path.join(REPO_ROOT, name), ignore_errors=True)
 
 
 def _install_classical_tls():
-    """Fall back to ECDSA P-256 for the TLS transport."""
     import datetime
     import ipaddress
     from cryptography import x509
@@ -309,7 +292,7 @@ def run_multi_agent_phase(cfg, reps, rounds):
         sessions = max(1, reps // 2)
         for r in range(sessions):
             print(f"[bench]  C-session {r + 1}/{sessions}")
-            orch.run_user_agent_interaction("bench task", workflow, xmss)
+            orch.run_user_agent_interaction(BENCH_TASK, workflow, xmss)
             for i, peer in enumerate(peers):
                 orch._task_state["current_step"] = i
                 drive(orch, peer, xmss, rounds)
@@ -319,10 +302,12 @@ def run_multi_agent_phase(cfg, reps, rounds):
 
 
 def collect_results(cfg, args, wall_s):
+    from lib.common import protocol_variant
     result = {
         "meta": {
             "python": platform.python_version(),
             "openssl": ssl.OPENSSL_VERSION,
+            "variant": protocol_variant(),
             "xmss": cfg["algorithms"]["xmss"],
             "mldsa": cfg["algorithms"]["mldsa"],
             "reps": args.reps,
@@ -347,7 +332,7 @@ def collect_results(cfg, args, wall_s):
 
 def print_table(result):
     print("\n" + "=" * 74)
-    print(f"  TABLE 1  ({result['meta']['xmss']})")
+    print(f"  TABLE 1  ({result['meta']['variant']}, {result['meta']['xmss']})")
     print("=" * 74)
     print(f"  {'row':44}{'mean ms':>11}{'sd':>9}{'n':>5}")
     print("  " + "-" * 68)
@@ -379,6 +364,8 @@ def main():
                         help="override the config.json XMSS algorithm")
     parser.add_argument("--tag", default="",
                         help="optional label appended to the output filename")
+    parser.add_argument("--variant", choices=("magiq", "magiqc"), default=None,
+                        help="protocol variant, overrides config.json")
     parser.add_argument("--classical-tls", action="store_true",
                         help="use ECDSA P-256 for the TLS transport when the "
                              "local OpenSSL lacks ML-DSA")
@@ -392,6 +379,9 @@ def main():
         with open(config_path, "w") as f:
             json.dump(cfg_file, f, indent=4)
         print(f"[bench] config.json xmss -> {args.xmss}")
+
+    if args.variant:
+        os.environ["MAGIQ_VARIANT"] = args.variant
 
     reset_state_dirs()
 
@@ -407,7 +397,8 @@ def main():
     run_multi_agent_phase(cfg, args.reps, args.rounds)
 
     result = collect_results(cfg, args, time.time() - t0)
-    name = f"table1_{args.tag}.json" if args.tag else "table1.json"
+    tags = [t for t in (args.tag, result["meta"]["variant"]) if t and t != "magiq"]
+    name = "_".join(["table1", *tags]) + ".json"
     out_path = os.path.join(HERE, name)
     with open(out_path, "w") as f:
         json.dump(result, f, indent=2)

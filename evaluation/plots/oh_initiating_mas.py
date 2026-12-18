@@ -12,7 +12,6 @@ MARKERS = ["o", "s", "^", "D", "v"]
 
 
 def cost_per_session_ms(t_agents):
-    """Contact resolution plus handshake, paid once per additional agent."""
     return (T_CONTACT_RES_INIT + T_HANDSHAKE_INIT) * t_agents
 
 
@@ -23,7 +22,6 @@ def main():
 
     for t_agents, color, marker in zip(AGENT_COUNTS, COLORS, MARKERS):
         per_session = cost_per_session_ms(t_agents)
-        # Cost is incurred once per A-session, so scale by sessions per day.
         overhead_s = [per_session * (DAY_IN_MIN / lifetime) / 1000
                       for lifetime in LIFETIME_MINUTES]
         ax.plot(x_pos, overhead_s, color=color, marker=marker,

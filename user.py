@@ -15,7 +15,6 @@ _CFG = load_config()
 
 
 class User:
-
     def __init__(self, user_data, xmss, tls_client, tls_paths, agent_cls=Agent):
         self.uid = user_data["uid"]
         self.password = user_data["password"]
@@ -39,7 +38,6 @@ class User:
         self._safe = safe_name(self.uid)
 
     def register(self, ca):
-        """Generate the user identity key, get a cert, register with provider."""
         costs = {}
 
         print(f"[USER:{self.uid}] Generating XMSS identity keys ({XMSS_ALGO}) ...")
@@ -208,7 +206,6 @@ class User:
 
     @staticmethod
     def read_clock():
-        """Read the current time. Models a single-host clock with zero skew."""
         return int(time.time())
 
     def _policy_for(self, aid):
@@ -239,14 +236,12 @@ class User:
         return sig, tau_start
 
     def user_sign_rcp(self, aid, chain_root, q, delta):
-        """Responder token, checked against the agent's RCP."""
         rcp = self._policy_for(aid).get("rcp", {})
         return self._sign_session_token(
             aid, chain_root, q, delta,
             int(rcp["Q"]), int(rcp["delta_sec"]), "tok^msg+Time (RCP)")
 
     def user_sign_icp_two_agent(self, aid, chain_root, q, delta):
-        """Initiator token in the two-agent case, where ICP behaves like RCP."""
         icp = self._policy_for(aid).get("icp", {})
         return self._sign_session_token(
             aid, chain_root, q, delta,
@@ -254,7 +249,6 @@ class User:
             "tok^msg+Time (ICP, 2-agent)")
 
     def user_sign_icp(self, aid, chain_roots, deltas, n_prime):
-        """Sign the merged C-session ICP token for a static workflow plan."""
         if self.xmss_handle is None:
             raise RuntimeError(f"User {self.uid}: no XMSS keys")
         icp = self._policy_for(aid).get("icp", {})

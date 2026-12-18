@@ -34,12 +34,10 @@ def _load_user_files():
 
 
 def agent_by_aid(users, aid):
-    """Resolve 'user@host:agent-name' to its registered Agent."""
     return users[aid.split(":")[0]].agents[aid]
 
 
 def setup_phase(agent_cls, label):
-    """Stand up a phase: CA, provider, PQ-TLS, registered users and agents."""
     banner(f"{label}: Initialise")
     xmss = XMSSWrapper()
     ca = CertificateAuthority()
@@ -88,7 +86,6 @@ def attach_llms(all_agents):
 
 
 def reset_agent_contexts(all_agents):
-    """Reset model context and LLM counters at task boundaries."""
     for agent in all_agents:
         if agent._app_agent:
             agent._app_agent.reset()
@@ -98,7 +95,6 @@ def reset_agent_contexts(all_agents):
 
 
 def run_two_agent_task(task_name, task, initiator, receiver, xmss):
-    """Run one task over a single A-session between two agents."""
     banner(task_name)
 
     if initiator._app_agent:
@@ -111,7 +107,7 @@ def run_two_agent_task(task_name, task, initiator, receiver, xmss):
                                  args=(rx_result,), daemon=True)
     rx_thread.start()
 
-    init_result = initiator.start_A_session(receiver.aid, xmss)
+    init_result = initiator.start_A_session(receiver.aid, xmss, task)
     init_session = init_result.get("session")
 
     deadline = time.time() + 5
@@ -141,7 +137,6 @@ def run_two_agent_task(task_name, task, initiator, receiver, xmss):
 
 
 def run_ma_task(task_name, task, workflow, orchestrator, receivers, xmss):
-    """Run one task as a C-session across a multi-step workflow."""
     banner(task_name)
     print(f"\n[TASK] {task}\n")
     try:
@@ -165,7 +160,6 @@ def run_ma_task(task_name, task, workflow, orchestrator, receivers, xmss):
 
 
 def run_phase_a(tasks):
-    """Two-agent phase. Each task names its initiator and receiver."""
     ctx = setup_phase(Agent, "PHASE A (two-agent)")
     try:
         attach_llms(ctx.all_agents)
@@ -182,7 +176,6 @@ def run_phase_a(tasks):
 
 
 def run_phase_b(tasks):
-    """Multi-agent phase. Each task names its orchestrator and workflow."""
     ctx = setup_phase(AgentMA, "PHASE B (multi-agent)")
     try:
         attach_llms(ctx.all_agents)
@@ -202,7 +195,6 @@ def run_phase_b(tasks):
 
 
 def run(two_agent_tasks, ma_tasks):
-    """Run the phases config.json enables against the given scenario."""
     banner("MAGIQ")
     t0 = time.time()
     try:

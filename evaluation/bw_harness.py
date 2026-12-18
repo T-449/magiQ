@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 from agent import Agent
 from agent_ma import AgentMA
 from ca import CertificateAuthority
-from lib.common import ROOT_DIR, certs_dir, load_config
+from lib.common import ROOT_DIR, certs_dir, load_config, protocol_variant
 from lib.crypto import XMSSWrapper, XMSS_ALGO
 from lib.tls_channel import TLSClient, TLSServer, generate_tls_certs
 from provider import Provider
@@ -24,7 +24,6 @@ REPS = int(sys.argv[3]) if len(sys.argv) > 3 else 1
 
 
 def stub_app_layer(agent, size):
-    """Replace the LLM application layer with a fixed-size responder."""
     reply = "R" * size
     agent._app_agent = None
     agent._handle_app_request = lambda req, _reply=reply: {"msg": _reply}
@@ -77,12 +76,11 @@ def teardown(xmss, server, agents):
 
 
 def drive_session(initiator, receiver, xmss, rounds):
-    """Run one A-session and return (handshake, control, data, rounds_done)."""
     rx = {}
     thread = threading.Thread(target=receiver.run_receiver_loop, args=(rx,),
                               daemon=True)
     thread.start()
-    session = initiator.start_A_session(receiver.aid, xmss)["session"]
+    session = initiator.start_A_session(receiver.aid, xmss, "bandwidth measurement task")["session"]
 
     deadline = time.time() + 15
     while rx.get("handshake") is None and time.time() < deadline:
@@ -114,7 +112,6 @@ def drive_session(initiator, receiver, xmss, rounds):
 
 
 def per_action(client):
-    """Average per-message TLS payload sizes, keyed by provider action."""
     out = {}
     for action, stats in client.bandwidth_by_action().items():
         n = max(stats["msg_sent"], 1)
@@ -239,9 +236,12 @@ def report(two, ma):
     print(f"  multi-agent agent-comm = {kb(ma_comm):.2f} KB  "
           f"({ma_comm / two_agent_comm:.2f}x for t=2)")
 
-    out_path = os.path.join(HERE, "bw_results.json")
+    variant = protocol_variant()
+    suffix = "" if variant == "magiq" else f"_{variant}"
+    out_path = os.path.join(HERE, f"bw_results{suffix}.json")
     with open(out_path, "w") as f:
-        json.dump({"xmss": XMSS_ALGO, "payload": PAYLOAD, "rounds": ROUNDS,
+        json.dump({"variant": variant, "xmss": XMSS_ALGO,
+                   "payload": PAYLOAD, "rounds": ROUNDS,
                    "two_agent": two, "multi_agent": ma}, f, indent=2,
                   default=str)
     print(f"\n  raw results -> {out_path}")

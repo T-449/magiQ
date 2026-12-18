@@ -21,6 +21,7 @@
     "certs": "certs",
     "registries": "registries"
   },
+  "variant": "magiq",
   "debug": false,
   "run_phase_a": false,
   "run_phase_b": true

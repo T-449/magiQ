@@ -1,12 +1,5 @@
-"""
-Two-agent:   {"name", "task", "initiator", "receiver"}
-Multi-agent: {"name", "task", "orchestrator", "workflow"}
-             workflow is a list of {"agent_aid", "instruction"} in contact order
-"""
-
 ORCHESTRATOR = "bob@domain.com:agent-beta"
 
-# Bob orchestrates, and the order below defines the static workflow.
 RECEIVERS = [
     ("alice@domain.com:agent-alpha", "Alice"),
     ("mallory@domain.com:agent-gamma", "Mallory"),
@@ -52,10 +45,8 @@ TWO_AGENT_TASKS = [
 ]
 
 
-# The orchestrator's model never sees the overall TASK_MA_* string, because
-# AgentMA._build_step_task() composes each step's prompt from the receiver
-# instruction plus the carried handoff. Anything aimed at the orchestrator
-# therefore has to travel inside `instruction`, which is what these rules do.
+# The orchestrator only sees each step's instruction plus the handoff, never
+# TASK_MA_*, so rules meant for it must live in `instruction`.
 _FINAL_RULE = {
     "calendar": (
         " COORDINATOR RULE (this is the final step): before proposing any time, "
@@ -88,7 +79,6 @@ _FINAL_RULE = {
 
 
 def _workflow(instruction_fn, kind):
-    """Build a t-step static workflow, one step per receiving agent."""
     last = len(RECEIVERS) - 1
     return [{"agent_aid": aid,
              "instruction": instruction_fn(i, name)

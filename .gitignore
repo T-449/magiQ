@@ -27,7 +27,7 @@ output/
 
 # Evaluation output
 evaluation/table1*.json
-evaluation/bw_results.json
+evaluation/bw_results*.json
 evaluation/plots/*.pdf
 evaluation/plots/*.png
 

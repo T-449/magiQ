@@ -1,13 +1,3 @@
-/*
-C wrapper around the liboqs XMSS stateful-signature API.
-
-Exposes a handle-based interface so Python can drive XMSS keygen, sign and
-verify through ctypes without managing the OQS_SIG_STFL_SECRET_KEY lifecycle.
-
-Built by setup.sh:
-    cc -shared -fPIC -O2 -o libxmss_helper.so xmss_helper.c -loqs
-*/
-
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -114,8 +104,6 @@ int xmss_keygen(const char *algo) {
     fprintf(stderr, "[xmss_helper] keygen done (handle %d, pk=%zu bytes)\n",
             idx, h->pk_len);
 
-    /* If store_cb did not fire during keygen, serialise the secret key
-       explicitly through the function pointer on the key struct. */
     if (!h->sk_buf || h->sk_buf_len == 0) {
         fprintf(stderr, "[xmss_helper] store_cb did not fire, "
                 "trying explicit serialize ...\n");

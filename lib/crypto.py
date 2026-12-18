@@ -1,9 +1,3 @@
-"""
-Post-quantum primitives and application-level certificates.
-
-XMSS goes through libxmss_helper via ctypes, ML-DSA-65 through liboqs-python.
-"""
-
 import ctypes
 import json
 import os
@@ -21,8 +15,6 @@ MLDSA_ALGO = _CFG["algorithms"]["mldsa"]
 
 
 class XMSSWrapper:
-    """Handle-based XMSS keygen, sign and verify."""
-
     def __init__(self, lib_path=None):
         if lib_path is None:
             lib_path = os.path.join(
@@ -85,9 +77,8 @@ class XMSSWrapper:
         algo = algo or XMSS_ALGO
         sig_buf = (ctypes.c_uint8 * self.sig_length(algo))()
         sig_len = ctypes.c_size_t(0)
-        # from_buffer_copy does one bulk memcpy. Splatting the message would
-        # push every byte as a separate Python argument, which is roughly
-        # 2000x slower on a 48 KB m_0 and would dominate the measured cost.
+        # Splatting bytes into the ctypes array is ~2000x slower on a 48 KB m_0
+        # and would dominate the measured signing cost.
         msg_buf = (ctypes.c_uint8 * len(message)).from_buffer_copy(message)
         if self._lib.xmss_sign(handle, msg_buf, len(message),
                                sig_buf, ctypes.byref(sig_len)) != 0:
@@ -111,8 +102,6 @@ class XMSSWrapper:
 
 
 class MLDSAWrapper:
-    """ML-DSA-65 keygen, sign and verify via liboqs-python."""
-
     def __init__(self, algo=None):
         self.algo = algo or MLDSA_ALGO
 
