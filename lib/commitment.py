@@ -24,10 +24,10 @@ class CRS:
         self.trapdoor = trapdoor
 
     @classmethod
-    def setup(cls):
+    def setup(cls, keep_trapdoor=False):
         with oqs.KeyEncapsulation(KEM_ALGO) as kem:
             pk = kem.generate_keypair()
-            return cls(pk, kem.export_secret_key())
+            return cls(pk, kem.export_secret_key() if keep_trapdoor else None)
 
 
 def _stream(key, n):

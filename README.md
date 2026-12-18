@@ -71,6 +71,19 @@ MAGIQ_VARIANT=magiqc python evaluation/bw_harness.py
 ```
 Writes `evaluation/bw_results.json` (`bw_results_magiqc.json` for MAGIQ-C). Byte counts are machine-independent but only meaningful over full PQ-mTLS.
 
+### MAGIQ vs MAGIQ-C
+Runs the commitment microbenchmark, Table 1 and bandwidth for both variants, then compares them:
+```sh
+evaluation/run_magiqc_eval.sh                          # XMSS-SHA2_16_256, 8 reps
+evaluation/run_magiqc_eval.sh XMSS-SHA2_10_256 2       # quick check
+```
+The pieces can also be run on their own:
+```sh
+python evaluation/bench_commitment.py      # Com/Verify/Extract, CRS setup, sid sizes per task length
+python evaluation/compare_variants.py      # side-by-side table, writes evaluation/magiqc_table.tex
+```
+`config.json` is restored when the script exits. Bandwidth needs full PQ-mTLS, so pass `--classical-tls` as the third argument only on hosts without OpenSSL 3.5, and expect the bandwidth step to fail there.
+
 ### Plots
 ```sh
 python evaluation/plots/amortised_proto_oh_a_anywhere.py

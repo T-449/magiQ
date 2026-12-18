@@ -28,6 +28,9 @@ output/
 # Evaluation output
 evaluation/table1*.json
 evaluation/bw_results*.json
+evaluation/commitment*.json
+evaluation/magiqc_table.tex
+config.json.bak
 evaluation/plots/*.pdf
 evaluation/plots/*.png
 
